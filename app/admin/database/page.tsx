@@ -14,6 +14,8 @@ export default function DatabaseManagementPage() {
     const [fuelLoading, setFuelLoading] = useState(false)
     const [integrityLoading, setIntegrityLoading] = useState(false)
     const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false)
+    const [forceCleanupDialogOpen, setForceCleanupDialogOpen] = useState(false)
+    const [cleanupAuditWarning, setCleanupAuditWarning] = useState("")
     const [resetFuelDialogOpen, setResetFuelDialogOpen] = useState(false)
     const [cleaning, setCleaning] = useState(false)
     const [integrityIssues, setIntegrityIssues] = useState<IntegrityIssue[]>([])
@@ -37,14 +39,19 @@ export default function DatabaseManagementPage() {
         }
     }
 
-    const handleCleanup = async () => {
+    const handleCleanup = async (forceUnreviewed: boolean = false) => {
         setCleaning(true)
         try {
-            const res = await cleanMonthData()
+            const res: any = await cleanMonthData({ forceUnreviewed })
             if (res.success) {
                 toast.success(res.message || "Limpieza completada")
                 setCleanupDialogOpen(false)
+                setForceCleanupDialogOpen(false)
                 router.refresh()
+            } else if (res.requiresAuditConfirm) {
+                setCleanupDialogOpen(false)
+                setCleanupAuditWarning(res.error || "Hay registros sin auditar.")
+                setForceCleanupDialogOpen(true)
             } else {
                 toast.error("Error: " + res.error)
             }
@@ -205,7 +212,28 @@ export default function DatabaseManagementPage() {
                     </>
                 }
                 confirmLabel="Sí, vaciar datos"
-                onConfirm={handleCleanup}
+                onConfirm={() => handleCleanup(false)}
+                isLoading={cleaning}
+            />
+
+            <DeleteConfirmDialog
+                open={forceCleanupDialogOpen}
+                onOpenChange={setForceCleanupDialogOpen}
+                title="Auditoría mensual incompleta"
+                description={
+                    <div className="space-y-2">
+                        <p>{cleanupAuditWarning}</p>
+                        <p>
+                            Puedes revisar primero en{" "}
+                            <Link href="/control/combustible/auditoria" className="underline text-neutral-900">
+                                Auditoría de combustible
+                            </Link>{" "}
+                            o continuar eliminando fotos sin auditar.
+                        </p>
+                    </div>
+                }
+                confirmLabel="Vaciar de todas formas"
+                onConfirm={() => handleCleanup(true)}
                 isLoading={cleaning}
             />
 

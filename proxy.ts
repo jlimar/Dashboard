@@ -91,8 +91,12 @@ export async function proxy(request: NextRequest) {
         return NextResponse.redirect(new URL("/unauthorized", request.url))
     }
 
-    // 5. Control / Supervisor
-    if (path.startsWith("/control") && !hasRole("supervisor")) {
+    // 5. Control / Supervisor (Auditoria & Gerencia allowed on /control/combustible/auditoria)
+    if (path.startsWith("/control/combustible/auditoria")) {
+        if (!hasRole("supervisor") && !hasRole("auditoria") && !hasRole("gerencia") && !hasRole("combustible")) {
+            return NextResponse.redirect(new URL("/unauthorized", request.url))
+        }
+    } else if (path.startsWith("/control") && !hasRole("supervisor")) {
         return NextResponse.redirect(new URL("/unauthorized", request.url))
     }
 

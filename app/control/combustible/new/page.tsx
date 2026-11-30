@@ -6,7 +6,7 @@ import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import * as z from "zod"
 import { format, setHours, setMinutes, setSeconds } from "date-fns"
-import { CalendarIcon, Loader2, ArrowLeft, Camera } from "lucide-react"
+import { CalendarIcon, Loader2, ArrowLeft, Camera, RotateCw, ZoomIn } from "lucide-react"
 
 import { Calendar } from "@/components/ui/calendar"
 import { CustomDropdown } from "@/components/ui/custom-dropdown"
@@ -37,16 +37,26 @@ import { cn } from "@/lib/utils"
 import { createClient } from "@/lib/supabase/client"
 import Link from "next/link"
 
-import { createFuelLog, getVehicles, getVehicleDetailsAction, getActiveDriverAction, registerVoidedTicket } from "../actions"
+import {
+    createFuelLog,
+    getVehicles,
+    getVehicleDetailsAction,
+    getActiveDriverAction,
+    registerVoidedTicket,
+    inspectTicketPhotoAction,
+    type FuelAuditClientPayload,
+} from "../actions"
+import { resolveTankCapacity, type AuditFlag } from "@/lib/fuel-audit"
 
 const formSchema = z.object({
     ticket_number: z.string().min(1, "Número de ticket requerido"),
     fuel_date: z.date({
-        required_error: "Fecha requerida",
+        error: "Fecha requerida",
     }),
     vehicle_id: z.string().min(1, "Seleccione un vehículo"),
     driver_name: z.string().min(1, "Nombre del conductor requerido"),
     liters: z.coerce.number().min(0.01, "Litros deben ser mayor a 0"),
+    confirm_liters: z.coerce.number().min(0.01, "Confirma los litros del ticket"),
     mileage: z.coerce.number().min(0, "Kilometraje requerido"),
     ticket_url: z.string().optional(),
     notes: z.string().optional(),
@@ -59,6 +69,13 @@ const formSchema = z.object({
             code: z.ZodIssueCode.custom,
             message: "Debe seleccionar el vehículo prestamista",
             path: ["talonario_vehiculo_id"],
+        });
+    }
+    if (Math.abs((Number(data.liters) || 0) - (Number(data.confirm_liters) || 0)) > 0.001) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "Los litros no coinciden con el valor confirmado",
+            path: ["confirm_liters"],
         });
     }
 });
@@ -88,6 +105,22 @@ function NewFuelLogContent() {
     // Void Ticket Alert State
     const [voidTicketDialogOpen, setVoidTicketDialogOpen] = useState(false)
 
+    // Photo Telemetry & Real-Time Audit State (no external AI)
+    const [analyzingPhoto, setAnalyzingPhoto] = useState(false)
+    const [photoRotation, setPhotoRotation] = useState(0)
+    const [photoZoomed, setPhotoZoomed] = useState(false)
+    const [telemetryResult, setTelemetryResult] = useState<{
+        exifTakenAt: string | null
+        imageSha256: string | null
+        brokenPhoto: boolean
+        warnings: AuditFlag[]
+    } | null>(null)
+    const [auditBypassOpen, setAuditBypassOpen] = useState(false)
+    const [auditBypassFlags, setAuditBypassFlags] = useState<AuditFlag[]>([])
+    const [bypassNote, setBypassNote] = useState("")
+    const [pendingSequenceBypass, setPendingSequenceBypass] = useState(false)
+    const [pendingForceKm, setPendingForceKm] = useState(false)
+
     const supabase = createClient()
 
     useEffect(() => {
@@ -105,6 +138,7 @@ function NewFuelLogContent() {
             ticket_number: "",
             driver_name: "",
             liters: 0,
+            confirm_liters: 0,
             mileage: 0,
             ticket_url: "",
             notes: "",
@@ -153,6 +187,32 @@ function NewFuelLogContent() {
         }
     }, [searchParams, form])
 
+    const runPhotoInspection = async (ticketUrl: string) => {
+        setAnalyzingPhoto(true)
+        try {
+            const values = form.getValues()
+            const inspection = await inspectTicketPhotoAction({
+                ticketUrl,
+                typedDate: values.fuel_date ? format(values.fuel_date, "yyyy-MM-dd") : undefined,
+            })
+
+            setTelemetryResult({
+                exifTakenAt: inspection.exifTakenAt,
+                imageSha256: inspection.imageSha256,
+                brokenPhoto: inspection.brokenPhoto,
+                warnings: inspection.warnings || [],
+            })
+
+            if ((inspection.warnings || []).some((w) => w.severity === "critical")) {
+                toast.warning("La verificación de foto detectó una alerta en este comprobante")
+            }
+        } catch (err) {
+            console.error(err)
+        } finally {
+            setAnalyzingPhoto(false)
+        }
+    }
+
     const onUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0]
         if (!file) return
@@ -174,36 +234,62 @@ function NewFuelLogContent() {
                 .getPublicUrl(filePath)
 
             form.setValue("ticket_url", publicUrl)
+            setPhotoRotation(0)
+            setPhotoZoomed(false)
             toast.success("Imagen cargada correctamente")
+            setUploading(false)
+            await runPhotoInspection(publicUrl)
         } catch (error: any) {
             console.error(error)
             toast.error("Error subiendo imagen")
-        } finally {
             setUploading(false)
         }
     }
 
-    const onSubmit = async (values: z.infer<typeof formSchema>, bypass: boolean = false, forceKm: boolean = false) => {
+    const onSubmit = async (
+        values: z.infer<typeof formSchema>,
+        bypass: boolean = false,
+        forceKm: boolean = false,
+        forceAudit: boolean = false
+    ) => {
         setLoading(true)
+        const effectiveBypass = bypass || pendingSequenceBypass || values.is_skipped
+        const effectiveForceKm = forceKm || pendingForceKm
+
+        if (bypass) setPendingSequenceBypass(true)
+        if (forceKm) setPendingForceKm(true)
+
         try {
             // Adjust fuel_date to have current time
             const now = new Date()
             const adjustedDate = setSeconds(setMinutes(setHours(values.fuel_date, now.getHours()), now.getMinutes()), now.getSeconds())
-            
-            const payload = { 
-                ...values, 
+
+            const auditPayload: FuelAuditClientPayload | null = telemetryResult
+                ? {
+                      exifTakenAt: telemetryResult.exifTakenAt,
+                      imageSha256: telemetryResult.imageSha256,
+                      brokenPhoto: telemetryResult.brokenPhoto,
+                  }
+                : null
+
+            const { confirm_liters: _confirmLiters, ...restValues } = values
+            const payload = {
+                ...restValues,
                 fuel_date: adjustedDate,
-                is_skipped: bypass || values.is_skipped,
-                forceCorrection: forceKm 
+                is_skipped: effectiveBypass,
+                forceCorrection: effectiveForceKm,
+                auditPayload,
+                forceAuditBypass: forceAudit,
             }
 
-            const res = await createFuelLog(payload)
+            const res: any = await createFuelLog(payload)
 
             if (res.success) {
                 toast.success("Registro guardado correctamente")
                 router.push("/control/combustible")
                 setSequenceAlertOpen(false)
                 setCorrectionAlertOpen(false)
+                setAuditBypassOpen(false)
             } else {
                 if (res.requiresSequenceBypass) {
                     setLastTicketNum(res.lastTicket)
@@ -215,6 +301,10 @@ function NewFuelLogContent() {
                         vehicleId: values.vehicle_id
                     })
                     setCorrectionAlertOpen(true)
+                } else if (res.requiresAuditBypass) {
+                    setAuditBypassFlags(res.auditWarnings || [])
+                    setBypassNote(values.notes || "")
+                    setAuditBypassOpen(true)
                 } else {
                     toast.error("Error: " + res.error)
                 }
@@ -225,6 +315,24 @@ function NewFuelLogContent() {
             setLoading(false)
         }
     }
+
+    const watchedVehicleId = form.watch("vehicle_id")
+    const watchedLiters = Number(form.watch("liters")) || 0
+    const watchedConfirmLiters = Number(form.watch("confirm_liters")) || 0
+    const selectedVehicleObj = vehicles.find((v) => v.id === watchedVehicleId) || scannedVehicle
+    const selectedTankCap = resolveTankCapacity(selectedVehicleObj).capacity
+    const liveWarnings: AuditFlag[] = (() => {
+        const list: AuditFlag[] = [...(telemetryResult?.warnings || [])]
+        if (selectedTankCap && watchedLiters > selectedTankCap * 1.05) {
+            list.push({
+                code: "EXCEEDS_TANK_CAPACITY",
+                severity: "critical",
+                title: "Excede capacidad de tanque",
+                detail: `${watchedLiters} L supera el tanque habitual de esta unidad (${selectedTankCap} L).`,
+            })
+        }
+        return list
+    })()
 
     const vehicleOptions = vehicles.map((v) => ({
         value: v.id,
@@ -500,71 +608,110 @@ function NewFuelLogContent() {
                             />
                         </div>
 
-                        {/* Data Input */}
-                        <div className="grid grid-cols-2 gap-8">
-                            <FormField
-                                control={form.control}
-                                name="liters"
-                                render={({ field }) => (
-                                    <FormItem>
-                                        <FormLabel className="text-xs text-neutral-500 font-normal">Litros cargados</FormLabel>
-                                        <FormControl>
-                                            <input
-                                                type="number"
-                                                step="0.01"
-                                                min="0"
-                                                className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors tabular-nums"
-                                                {...field}
-                                            />
-                                        </FormControl>
-                                        <FormMessage />
-                                    </FormItem>
-                                )}
-                            />
-
-                            <FormField
-                                control={form.control}
-                                name="mileage"
-                                render={({ field }) => (
-                                    <FormItem>
-                                        <FormLabel className="text-xs text-neutral-500 font-normal">Nuevo kilometraje (km)</FormLabel>
-                                        <FormControl>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors tabular-nums"
-                                                {...field}
-                                            />
-                                        </FormControl>
-                                        <FormMessage />
-                                    </FormItem>
-                                )}
-                            />
-                        </div>
-
-                        {/* Image Upload */}
+                        {/* Photo First: Capture / Rotate to read digits accurately */}
                         <div className="space-y-2">
                             <FormLabel className="text-xs text-neutral-500 font-normal">Evidencia (foto del ticket)</FormLabel>
                             <div className="relative group">
                                 {form.watch("ticket_url") ? (
-                                    <div className="space-y-2">
-                                        <div className="relative w-full aspect-video overflow-hidden bg-neutral-50">
-                                            <img src={form.getValues("ticket_url")} alt="Ticket" className="object-cover w-full h-full" />
+                                    <div className="space-y-2.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-neutral-500">
+                                            <div className="flex items-center gap-4">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPhotoRotation((r) => (r + 90) % 360)}
+                                                    className="inline-flex items-center gap-1.5 hover:text-neutral-900 transition-colors active:scale-[0.985]"
+                                                >
+                                                    <RotateCw className="w-3.5 h-3.5" strokeWidth={1.25} />
+                                                    Rotar ({photoRotation}°)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPhotoZoomed((z) => !z)}
+                                                    className="inline-flex items-center gap-1.5 hover:text-neutral-900 transition-colors active:scale-[0.985]"
+                                                >
+                                                    <ZoomIn className="w-3.5 h-3.5" strokeWidth={1.25} />
+                                                    {photoZoomed ? "Ajustar" : "Acercar"}
+                                                </button>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                className="text-red-600 hover:text-red-700 transition-colors active:scale-[0.985]"
+                                                onClick={() => {
+                                                    form.setValue("ticket_url", "")
+                                                    setTelemetryResult(null)
+                                                    setPhotoRotation(0)
+                                                    setPhotoZoomed(false)
+                                                }}
+                                            >
+                                                Eliminar y repetir
+                                            </button>
                                         </div>
-                                        <button
-                                            type="button"
-                                            className="text-xs text-red-600 hover:text-red-700 transition-colors"
-                                            onClick={() => form.setValue("ticket_url", "")}
-                                        >
-                                            Eliminar y repetir
-                                        </button>
+
+                                        <div className="relative w-full h-72 overflow-auto bg-neutral-50 border border-neutral-100 flex items-center justify-center">
+                                            <img
+                                                src={form.getValues("ticket_url")}
+                                                alt="Ticket"
+                                                style={{
+                                                    transform: `rotate(${photoRotation}deg) scale(${photoZoomed ? 1.65 : 1})`,
+                                                }}
+                                                className="max-h-full max-w-full object-contain transition-transform duration-150"
+                                            />
+                                        </div>
+
+                                        {(analyzingPhoto || telemetryResult || liveWarnings.length > 0) && (
+                                            <div className="pt-2 border-t border-neutral-100 space-y-2">
+                                                {analyzingPhoto ? (
+                                                    <div className="flex items-center gap-2 text-xs text-neutral-500">
+                                                        <Loader2 className="w-3.5 h-3.5 animate-spin text-neutral-500" />
+                                                        <span>Verificando huella SHA-256 y fecha EXIF de captura...</span>
+                                                    </div>
+                                                ) : telemetryResult && (
+                                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-neutral-400">
+                                                        <span>
+                                                            Foto verificada · Hash {telemetryResult.imageSha256?.slice(0, 10) || "ok"}
+                                                        </span>
+                                                        {telemetryResult.exifTakenAt && (
+                                                            <span>
+                                                                EXIF {telemetryResult.exifTakenAt.slice(0, 16).replace("T", " ")}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                )}
+
+                                                {liveWarnings.length > 0 && (
+                                                    <div className="space-y-1.5 pt-1">
+                                                        {liveWarnings.map((w, idx) => (
+                                                            <div key={`${w.code}-${idx}`} className="flex items-start gap-2 text-xs">
+                                                                <span
+                                                                    className={cn(
+                                                                        "mt-1.5 w-1.5 h-1.5 rounded-full shrink-0",
+                                                                        w.severity === "critical" ? "bg-red-600" : "bg-amber-500"
+                                                                    )}
+                                                                />
+                                                                <div className="min-w-0">
+                                                                    <span
+                                                                        className={cn(
+                                                                            "font-medium",
+                                                                            w.severity === "critical" ? "text-red-600" : "text-neutral-900"
+                                                                        )}
+                                                                    >
+                                                                        {w.title}:
+                                                                    </span>{" "}
+                                                                    <span className="text-neutral-500">{w.detail}</span>
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
                                 ) : (
                                     <div className="relative border-b border-dashed border-neutral-200 py-8 flex flex-col items-center gap-2 hover:border-neutral-400 transition-colors cursor-pointer">
                                         <Camera className="w-5 h-5 text-neutral-400" strokeWidth={1.25} />
                                         <div className="text-center">
                                             <p className="text-sm text-neutral-700">Tomar foto del ticket</p>
-                                            <p className="text-xs text-neutral-400">Usa la cámara o sube desde la galería</p>
+                                            <p className="text-xs text-neutral-400">Sube primero la foto para leer los dígitos sin errores</p>
                                         </div>
                                         <input
                                             type="file"
@@ -585,6 +732,82 @@ function NewFuelLogContent() {
                             </div>
                         </div>
 
+                        {/* Data Input with Double-Entry Liters Confirmation */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
+                            <FormField
+                                control={form.control}
+                                name="liters"
+                                render={({ field }) => (
+                                    <FormItem>
+                                        <div className="flex items-center justify-between gap-2">
+                                            <FormLabel className="text-xs text-neutral-500 font-normal">Litros cargados</FormLabel>
+                                            {selectedTankCap && (
+                                                <span className="text-[11px] font-mono tabular-nums text-neutral-400">
+                                                    Tanque {selectedTankCap} L
+                                                </span>
+                                            )}
+                                        </div>
+                                        <FormControl>
+                                            <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors font-mono tabular-nums"
+                                                {...field}
+                                            />
+                                        </FormControl>
+                                        <FormMessage />
+                                    </FormItem>
+                                )}
+                            />
+
+                            <FormField
+                                control={form.control}
+                                name="confirm_liters"
+                                render={({ field }) => (
+                                    <FormItem>
+                                        <div className="flex items-center justify-between gap-2">
+                                            <FormLabel className="text-xs text-neutral-500 font-normal">Confirmar litros</FormLabel>
+                                            {watchedConfirmLiters > 0 && Math.abs(watchedLiters - watchedConfirmLiters) > 0.001 && (
+                                                <span className="text-[11px] text-red-600">No coincide</span>
+                                            )}
+                                        </div>
+                                        <FormControl>
+                                            <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                placeholder="Reingresa el número"
+                                                onPaste={(e) => e.preventDefault()}
+                                                className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors font-mono tabular-nums"
+                                                {...field}
+                                            />
+                                        </FormControl>
+                                        <FormMessage />
+                                    </FormItem>
+                                )}
+                            />
+
+                            <FormField
+                                control={form.control}
+                                name="mileage"
+                                render={({ field }) => (
+                                    <FormItem>
+                                        <FormLabel className="text-xs text-neutral-500 font-normal">Nuevo kilometraje (km)</FormLabel>
+                                        <FormControl>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors font-mono tabular-nums"
+                                                {...field}
+                                            />
+                                        </FormControl>
+                                        <FormMessage />
+                                    </FormItem>
+                                )}
+                            />
+                        </div>
+
                         <div className="pt-6 border-t border-neutral-100 flex items-center justify-between gap-4">
                             <button
                                 type="button"
@@ -602,10 +825,16 @@ function NewFuelLogContent() {
 
                             <button
                                 type="submit"
-                                className="text-sm font-medium text-neutral-900 hover:text-neutral-600 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
-                                disabled={loading || uploading}
+                                className="text-sm font-medium text-neutral-900 hover:text-neutral-600 transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 active:scale-[0.985]"
+                                disabled={loading || uploading || analyzingPhoto}
                             >
-                                {loading ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Guardando...</> : "Guardar registro"}
+                                {loading ? (
+                                    <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Guardando...</>
+                                ) : analyzingPhoto ? (
+                                    <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Verificando foto...</>
+                                ) : (
+                                    "Guardar registro"
+                                )}
                             </button>
                         </div>
                     </form>
@@ -754,6 +983,85 @@ function NewFuelLogContent() {
                             className="text-xs font-medium text-red-600 hover:text-red-700 transition-colors"
                         >
                             Confirmar anulación
+                        </button>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
+
+            {/* REAL-TIME AUDIT BYPASS ALERT */}
+            <AlertDialog open={auditBypassOpen} onOpenChange={setAuditBypassOpen}>
+                <AlertDialogContent className="max-w-md bg-white/95 backdrop-blur-xs border border-neutral-200/70 shadow-sm p-6 animate-in fade-in zoom-in-95 duration-150">
+                    <AlertDialogHeader className="text-left space-y-1.5">
+                        <AlertDialogTitle className="text-base font-medium text-neutral-900">
+                            Alerta de auditoría antes de guardar
+                        </AlertDialogTitle>
+                        <AlertDialogDescription className="text-sm text-neutral-500 leading-relaxed">
+                            Se detectaron inconsistencias críticas en este registro. Corrige los datos del formulario o indica una justificación obligatoria para guardarlo de todas formas.
+                        </AlertDialogDescription>
+                    </AlertDialogHeader>
+
+                    {auditBypassFlags.length > 0 && (
+                        <div className="mt-3 divide-y divide-neutral-100 border-t border-b border-neutral-100 max-h-48 overflow-y-auto">
+                            {auditBypassFlags.map((flag, idx) => (
+                                <div key={`${flag.code}-${idx}`} className="py-2 text-xs">
+                                    <div className="flex items-center gap-2">
+                                        <span
+                                            className={cn(
+                                                "w-1.5 h-1.5 rounded-full shrink-0",
+                                                flag.severity === "critical" ? "bg-red-600" : "bg-amber-500"
+                                            )}
+                                        />
+                                        <span className={flag.severity === "critical" ? "font-medium text-red-600" : "font-medium text-neutral-900"}>
+                                            {flag.title}
+                                        </span>
+                                    </div>
+                                    <p className="text-neutral-500 mt-0.5 pl-3.5">{flag.detail}</p>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    <div className="mt-4">
+                        <input
+                            type="text"
+                            value={bypassNote}
+                            placeholder="Justificación obligatoria (ej. Ticket 052 cubre varias motos)"
+                            className="w-full bg-transparent border-b border-neutral-200 focus:border-neutral-900 py-1.5 text-sm text-neutral-900 outline-none transition-colors"
+                            onChange={(e) => {
+                                setBypassNote(e.target.value)
+                                form.setValue("notes", e.target.value)
+                            }}
+                        />
+                    </div>
+
+                    <AlertDialogFooter className="mt-6 flex flex-row items-center justify-end gap-5">
+                        <button
+                            type="button"
+                            onClick={() => setAuditBypassOpen(false)}
+                            className="text-xs text-neutral-500 hover:text-neutral-900 transition-colors active:scale-[0.985]"
+                        >
+                            Volver y corregir
+                        </button>
+                        <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => {
+                                const trimmed = bypassNote.trim()
+                                if (trimmed.length < 5) {
+                                    toast.error("Indica una justificación válida (mínimo 5 caracteres)")
+                                    return
+                                }
+                                form.setValue("notes", trimmed)
+                                onSubmit(
+                                    { ...form.getValues(), notes: trimmed },
+                                    pendingSequenceBypass,
+                                    pendingForceKm,
+                                    true
+                                )
+                            }}
+                            className="text-xs font-medium text-red-600 hover:text-red-700 transition-colors active:scale-[0.985]"
+                        >
+                            Guardar con observación
                         </button>
                     </AlertDialogFooter>
                 </AlertDialogContent>

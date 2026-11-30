@@ -4,6 +4,20 @@ import { createClient } from "@/lib/supabase/server"
 import { revalidatePath } from "next/cache"
 import { format } from "date-fns"
 import { getMileageSource, correctMileage } from "@/app/admin/vehiculos/actions"
+import { inspectReceiptUrl } from "@/lib/fuel-receipt-telemetry"
+import {
+    diffCalendarDays,
+    runFuelAuditEngine,
+    toCaracasDateParts,
+    type AuditFlag,
+    type AuditRecordInput,
+} from "@/lib/fuel-audit"
+
+export interface FuelAuditClientPayload {
+    exifTakenAt?: string | null
+    imageSha256?: string | null
+    brokenPhoto?: boolean
+}
 
 export interface FuelLogData {
     ticket_number: string
@@ -17,6 +31,113 @@ export interface FuelLogData {
     forceCorrection?: boolean 
     is_skipped?: boolean // [NEW] Flag if user is skipping a number
     talonario_vehiculo_id?: string // [NEW] ID of the vehicle whose pad is being used
+    auditPayload?: FuelAuditClientPayload | null
+    forceAuditBypass?: boolean
+}
+
+function isMissingAuditTableError(error: any): boolean {
+    const code = error?.code || ""
+    const msg = String(error?.message || "")
+    return (
+        code === "42P01" ||
+        code === "PGRST205" ||
+        msg.includes("fuel_audit_results") ||
+        msg.includes("fuel_reconciliations") ||
+        msg.includes("fuel_daily_station_totals")
+    )
+}
+
+export async function inspectTicketPhotoAction(params: {
+    ticketUrl: string
+    typedDate?: string
+}) {
+    const supabase = await createClient()
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) {
+        return {
+            success: false,
+            brokenPhoto: false,
+            exifTakenAt: null,
+            imageSha256: null,
+            duplicateImageLog: null,
+            warnings: [] as AuditFlag[],
+            error: "No autenticado",
+        }
+    }
+
+    const inspection = await inspectReceiptUrl(params.ticketUrl)
+    const warnings: AuditFlag[] = []
+    let duplicateImageLog: { id: string; ticket_number: string } | null = null
+
+    if (inspection.brokenPhoto) {
+        warnings.push({
+            code: "BROKEN_PHOTO",
+            severity: "warning",
+            title: "Foto inaccesible",
+            detail: inspection.error || "No se pudo leer la imagen desde Storage.",
+        })
+    }
+
+    // Check duplicate image hash against stored audit telemetry (graceful if migration pending)
+    if (inspection.telemetry?.sha256) {
+        try {
+            const { data: dupSha, error: shaErr } = await supabase
+                .from("fuel_audit_results")
+                .select("fuel_log_id")
+                .eq("image_sha256", inspection.telemetry.sha256)
+                .limit(1)
+                .maybeSingle()
+
+            if (!shaErr && dupSha?.fuel_log_id) {
+                const { data: dupLog } = await supabase
+                    .from("fuel_logs")
+                    .select("id, ticket_number, status")
+                    .eq("id", dupSha.fuel_log_id)
+                    .eq("status", "active")
+                    .maybeSingle()
+
+                if (dupLog) {
+                    duplicateImageLog = { id: dupLog.id, ticket_number: dupLog.ticket_number }
+                    warnings.push({
+                        code: "DUPLICATE_IMAGE_HASH",
+                        severity: "critical",
+                        title: "Foto duplicada",
+                        detail: `Esta misma imagen ya está asociada al ticket #${dupLog.ticket_number}.`,
+                    })
+                }
+            }
+        } catch {
+            // Audit table may not be migrated yet
+        }
+    }
+
+    if (inspection.telemetry?.exifTakenAt && params.typedDate) {
+        const exifParts = toCaracasDateParts(inspection.telemetry.exifTakenAt)
+        const typedParts = toCaracasDateParts(params.typedDate)
+        if (exifParts && typedParts) {
+            const dDays = diffCalendarDays(exifParts.date, typedParts.date)
+            if (dDays >= 1) {
+                warnings.push({
+                    code: "EXIF_DATE_MISMATCH",
+                    severity: dDays >= 2 ? "critical" : "warning",
+                    title: "Fecha EXIF de foto distinta",
+                    detail: `La foto fue tomada el ${exifParts.date} ${exifParts.time}, distinto al ${typedParts.date} seleccionado.`,
+                    expectedValue: exifParts.date,
+                    actualValue: typedParts.date,
+                })
+            }
+        }
+    }
+
+    return {
+        success: inspection.ok,
+        brokenPhoto: inspection.brokenPhoto,
+        exifTakenAt: inspection.telemetry?.exifTakenAt || null,
+        imageSha256: inspection.telemetry?.sha256 || null,
+        duplicateImageLog,
+        warnings,
+        error: inspection.error,
+    }
 }
 
 function cleanTicketNumber(ticket: string): string {
@@ -32,7 +153,7 @@ export async function getVehicles() {
         supabase
             .from("vehiculos")
             .select(`
-                id, placa, modelo, codigo, 
+                id, placa, modelo, codigo, tipo, capacidad_tanque, odometro_averiado,
                 assigned_driver_id,
                 driver:profiles!assigned_driver_id(first_name, last_name)
             `)
@@ -184,23 +305,203 @@ export async function createFuelLog(data: FuelLogData) {
             }
         }
 
-        const { error } = await supabase.from("fuel_logs").insert({
+        const fuelDateIso = data.fuel_date
+            ? (data.fuel_date instanceof Date ? data.fuel_date.toISOString() : new Date(data.fuel_date).toISOString())
+            : new Date().toISOString()
+
+        // Ensure photo telemetry exists if ticket_url was uploaded without pre-inspection
+        let auditPayload = data.auditPayload || null
+        if (data.ticket_url && data.ticket_url !== "Sin Foto" && !auditPayload) {
+            try {
+                const inspected = await inspectReceiptUrl(data.ticket_url)
+                auditPayload = {
+                    exifTakenAt: inspected.telemetry?.exifTakenAt || null,
+                    imageSha256: inspected.telemetry?.sha256 || null,
+                    brokenPhoto: inspected.brokenPhoto,
+                }
+            } catch {
+                // Non-fatal fallback
+            }
+        }
+
+        // Gather vehicle & recent history for real-time audit rules
+        const [{ data: vehicleMeta }, { data: recentVehicleLogs }] = await Promise.all([
+            supabase
+                .from("vehiculos")
+                .select("id, codigo, placa, modelo, tipo, capacidad_tanque, odometro_averiado")
+                .eq("id", data.vehicle_id)
+                .maybeSingle(),
+            supabase
+                .from("fuel_logs")
+                .select("id, ticket_number, fuel_date, vehicle_id, talonario_vehiculo_id, driver_name, liters, mileage, ticket_url, notes, status")
+                .eq("vehicle_id", data.vehicle_id)
+                .eq("status", "active")
+                .order("fuel_date", { ascending: false })
+                .limit(25),
+        ])
+
+        const padLogsExtra: any[] = []
+        if (padVehicleId !== data.vehicle_id) {
+            const { data: padRows } = await supabase
+                .from("fuel_logs")
+                .select("id, ticket_number, fuel_date, vehicle_id, talonario_vehiculo_id, driver_name, liters, mileage, ticket_url, notes, status")
+                .or(`talonario_vehiculo_id.eq.${padVehicleId},and(talonario_vehiculo_id.is.null,vehicle_id.eq.${padVehicleId})`)
+                .eq("status", "active")
+                .order("fuel_date", { ascending: false })
+                .limit(100)
+            if (padRows) padLogsExtra.push(...padRows)
+        }
+
+        // Check existing image SHA-256 duplicates across all logs if audit table exists
+        let dupShaLog: any = null
+        if (auditPayload?.imageSha256) {
+            try {
+                const { data: shaMatch, error: shaErr } = await supabase
+                    .from("fuel_audit_results")
+                    .select("fuel_log_id")
+                    .eq("image_sha256", auditPayload.imageSha256)
+                    .limit(1)
+                    .maybeSingle()
+
+                if (!shaErr && shaMatch?.fuel_log_id) {
+                    const { data: matchedLog } = await supabase
+                        .from("fuel_logs")
+                        .select("id, ticket_number, fuel_date, vehicle_id, talonario_vehiculo_id, driver_name, liters, mileage, ticket_url, notes, status")
+                        .eq("id", shaMatch.fuel_log_id)
+                        .eq("status", "active")
+                        .maybeSingle()
+                    if (matchedLog) dupShaLog = matchedLog
+                }
+            } catch {
+                // Table may not exist yet
+            }
+        }
+
+        const contextMap = new Map<string, AuditRecordInput>()
+        for (const r of [...(recentVehicleLogs || []), ...padLogsExtra]) {
+            contextMap.set(r.id, {
+                id: r.id,
+                ticket_number: r.ticket_number,
+                fuel_date: r.fuel_date,
+                vehicle_id: r.vehicle_id,
+                talonario_vehiculo_id: r.talonario_vehiculo_id,
+                driver_name: r.driver_name,
+                liters: Number(r.liters) || 0,
+                mileage: Number(r.mileage) || 0,
+                ticket_url: r.ticket_url,
+                notes: r.notes,
+                status: r.status,
+                vehicle: r.vehicle_id === data.vehicle_id ? vehicleMeta : null,
+            })
+        }
+        if (dupShaLog) {
+            const existing = contextMap.get(dupShaLog.id)
+            if (existing) {
+                existing.image_sha256 = auditPayload?.imageSha256 || null
+            } else {
+                contextMap.set(dupShaLog.id, {
+                    id: dupShaLog.id,
+                    ticket_number: dupShaLog.ticket_number,
+                    fuel_date: dupShaLog.fuel_date,
+                    vehicle_id: dupShaLog.vehicle_id,
+                    talonario_vehiculo_id: dupShaLog.talonario_vehiculo_id,
+                    driver_name: dupShaLog.driver_name,
+                    liters: Number(dupShaLog.liters) || 0,
+                    mileage: Number(dupShaLog.mileage) || 0,
+                    ticket_url: dupShaLog.ticket_url,
+                    notes: dupShaLog.notes,
+                    status: dupShaLog.status,
+                    image_sha256: auditPayload?.imageSha256 || null,
+                })
+            }
+        }
+
+        const candidateId = "__candidate__"
+        const candidateRecord: AuditRecordInput = {
+            id: candidateId,
             ticket_number: cleanTicket,
-            fuel_date: data.fuel_date || new Date().toISOString(), // Use provided date (UI ensures current time)
+            fuel_date: fuelDateIso,
             vehicle_id: data.vehicle_id,
-            talonario_vehiculo_id: data.talonario_vehiculo_id || data.vehicle_id,
+            talonario_vehiculo_id: padVehicleId,
             driver_name: data.driver_name,
-            liters: data.liters,
-            mileage: data.mileage,
-            supervisor_id: user.id,
-            ticket_url: data.ticket_url,
-            notes: data.notes,
-            status: 'active'
-        })
+            liters: Number(data.liters) || 0,
+            mileage: Number(data.mileage) || 0,
+            ticket_url: data.ticket_url || null,
+            notes: data.notes || null,
+            status: "active",
+            vehicle: vehicleMeta || null,
+            exif_taken_at: auditPayload?.exifTakenAt || null,
+            image_sha256: auditPayload?.imageSha256 || null,
+            broken_photo: Boolean(auditPayload?.brokenPhoto),
+        }
+
+        const findings = runFuelAuditEngine([...Array.from(contextMap.values()), candidateRecord])
+        const candidateFinding = findings.find((f) => f.logId === candidateId)
+        const criticalFlags = (candidateFinding?.flags || []).filter((fl) => fl.severity === "critical")
+
+        if (criticalFlags.length > 0 && !data.forceAuditBypass) {
+            return {
+                success: false,
+                error: criticalFlags[0].title,
+                requiresAuditBypass: true,
+                auditWarnings: candidateFinding?.flags || criticalFlags,
+            }
+        }
+
+        if (criticalFlags.length > 0 && data.forceAuditBypass && (!data.notes || data.notes.trim().length < 5)) {
+            return {
+                success: false,
+                error: "Debes indicar una observación de al menos 5 caracteres para justificar el guardado con alertas críticas.",
+                requiresAuditBypass: true,
+                auditWarnings: candidateFinding?.flags || criticalFlags,
+            }
+        }
+
+        const { data: insertedLog, error } = await supabase
+            .from("fuel_logs")
+            .insert({
+                ticket_number: cleanTicket,
+                fuel_date: fuelDateIso, // Use provided date (UI ensures current time)
+                vehicle_id: data.vehicle_id,
+                talonario_vehiculo_id: padVehicleId,
+                driver_name: data.driver_name,
+                liters: data.liters,
+                mileage: data.mileage,
+                supervisor_id: user.id,
+                ticket_url: data.ticket_url,
+                notes: data.notes,
+                status: 'active'
+            })
+            .select("id")
+            .single()
 
         if (error) throw error
 
+        // Persist initial audit telemetry & rule result (graceful if migration not yet applied)
+        if (insertedLog?.id && candidateFinding) {
+            try {
+                const { error: auditErr } = await supabase.from("fuel_audit_results").upsert({
+                    fuel_log_id: insertedLog.id,
+                    audit_status: candidateFinding.computedStatus,
+                    severity_score: candidateFinding.severityScore,
+                    flags: candidateFinding.flags,
+                    suggested_liters_delta: candidateFinding.suggestedLitersDelta,
+                    exif_taken_at: auditPayload?.exifTakenAt || null,
+                    image_sha256: auditPayload?.imageSha256 || null,
+                    audited_at: new Date().toISOString(),
+                    resolution_note: data.forceAuditBypass && data.notes ? `Bypass supervisor: ${data.notes.trim()}` : null,
+                }, { onConflict: "fuel_log_id" })
+
+                if (auditErr && !isMissingAuditTableError(auditErr)) {
+                    console.error("Save Fuel Audit Result Error:", auditErr)
+                }
+            } catch {
+                // Ignore if migration hasn't been executed yet
+            }
+        }
+
         revalidatePath("/control/combustible")
+        revalidatePath("/control/combustible/auditoria")
         revalidatePath("/gerencia")
         revalidatePath("/transporte")
 
@@ -289,15 +590,28 @@ export async function getFuelLogs(filters?: { startDate?: string, endDate?: stri
         return []
     }
 
-    // Map supervisor name manually if join fails or is complex, but basic join should work if FK exists.
-    // However, profiles usually reference auth.users. fuel_logs references auth.users.
-    // So fuel_logs.supervisor_id -> profiles.id should work if IDs match.
-    // To be safe, we can fetch profiles separately if needed, but let's try strict join first.
-    // Actually, explicit foreign key 'fuel_logs_supervisor_id_fkey' points to auth.users.
-    // Supabase Postgrest can switch to profiles if profiles.id is FK to auth.users.
-    // But usually we need to select `supervisor:profiles(...)` and ensuring `fuel_logs.supervisor_id` matches `profiles.id`.
+    const rows = data || []
+    if (rows.length > 0) {
+        try {
+            const ids = rows.map((r: any) => r.id)
+            const { data: auditRows, error: auditErr } = await supabase
+                .from("fuel_audit_results")
+                .select("fuel_log_id, audit_status, suggested_liters_delta, flags")
+                .in("fuel_log_id", ids)
 
-    return data
+            if (!auditErr && auditRows) {
+                const auditMap = new Map(auditRows.map((a: any) => [a.fuel_log_id, a]))
+                return rows.map((row: any) => ({
+                    ...row,
+                    audit: auditMap.get(row.id) || null,
+                }))
+            }
+        } catch {
+            // Audit table may not exist before migration
+        }
+    }
+
+    return rows
 }
 
 export async function getDailyReports() {

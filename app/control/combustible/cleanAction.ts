@@ -1,6 +1,6 @@
 "use server"
 
-export async function cleanMonthData() {
+export async function cleanMonthData(options?: { forceUnreviewed?: boolean }) {
     const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
     if (!serviceRoleKey) {
         return { success: false, error: "Configuration Error: Missing Service Key" }
@@ -45,6 +45,51 @@ export async function cleanMonthData() {
         // 3. Separate logs to DELETE
         const logsToDelete = allLogs.filter(log => !logsToKeep.has(log.id))
         if (logsToDelete.length === 0) return { success: true, message: "Solo queda el registro base de cada talonario. Nada más que limpiar." }
+
+        // Audit guard: prevent wiping un-audited or critical receipt photos unless explicitly confirmed
+        if (!options?.forceUnreviewed) {
+            const activeWithPhotos = logsToDelete.filter(
+                l => l.status === 'active' && l.ticket_url && l.ticket_url !== 'Sin Foto'
+            )
+            if (activeWithPhotos.length > 0) {
+                try {
+                    const photoIds = activeWithPhotos.map(l => l.id)
+                    const auditStatuses = new Map<string, string>()
+                    for (let i = 0; i < photoIds.length; i += 500) {
+                        const chunk = photoIds.slice(i, i + 500)
+                        const { data: auditRows, error: auditErr } = await supabase
+                            .from("fuel_audit_results")
+                            .select("fuel_log_id, audit_status")
+                            .in("fuel_log_id", chunk)
+
+                        if (auditErr) throw auditErr
+                        for (const row of auditRows || []) {
+                            auditStatuses.set(row.fuel_log_id, row.audit_status)
+                        }
+                    }
+
+                    let pendingCount = 0
+                    let criticalCount = 0
+                    for (const l of activeWithPhotos) {
+                        const st = auditStatuses.get(l.id)
+                        if (!st || st === 'pending') pendingCount++
+                        else if (st === 'critical' || st === 'warning') criticalCount++
+                    }
+
+                    if (pendingCount > 0 || criticalCount > 0) {
+                        return {
+                            success: false,
+                            requiresAuditConfirm: true,
+                            pendingCount,
+                            criticalCount,
+                            error: `Existen ${pendingCount} tickets con foto sin auditar y ${criticalCount} con alertas abiertas. Audítalos antes de eliminar sus fotos.`
+                        }
+                    }
+                } catch {
+                    // Audit table may not be migrated yet; skip guard gracefully
+                }
+            }
+        }
 
         const filePathsToDelete: string[] = []
         const idsToDelete: string[] = []

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react"
 import Link from "next/link"
 import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth } from "date-fns"
 import { es } from "date-fns/locale"
-import { ArrowLeft, Fuel, Plus, FileSpreadsheet, Filter, QrCode, Truck, X, Image as ImageIcon, RotateCcw, Send } from "lucide-react"
+import { ArrowLeft, Fuel, Plus, FileSpreadsheet, Filter, QrCode, Truck, X, Image as ImageIcon, RotateCcw, Send, ShieldCheck } from "lucide-react"
 import { DateRange } from "react-day-picker"
 import { DailyReportDialog } from "./daily-report-dialog"
 import * as XLSX from "xlsx"
@@ -39,11 +39,11 @@ export default function FuelControlPage() {
     const [todayStats, setTodayStats] = useState({ totalLiters: 0, count: 0 })
     const [filterDrawerOpen, setFilterDrawerOpen] = useState(false)
     const [activePreset, setActivePreset] = useState<string | null>(null)
-    
+
     // Reports State
     const [dailyReports, setDailyReports] = useState<any[]>([])
     const [selectedDailyReport, setSelectedDailyReport] = useState<any | null>(null)
-    
+
     // Annulment State
     const [annulDialogOpen, setAnnulDialogOpen] = useState(false)
     const [annulReason, setAnnulReason] = useState("")
@@ -147,7 +147,7 @@ export default function FuelControlPage() {
 
     const exportToExcel = () => {
         if (logs.length === 0) return
-        
+
         // Sort logs by Vehicle and then by Date
         const sortedLogs = [...logs].sort((a, b) => {
             const vA = a.vehicle?.codigo || ""
@@ -160,7 +160,7 @@ export default function FuelControlPage() {
         const excelData = sortedLogs.map(log => {
             const date = new Date(log.fuel_date)
             const motivo = [log.notes, log.void_reason].filter(Boolean).join(" - ")
-            
+
             let talonarioInfo = "Propio";
             if (log.talonario_vehiculo_id && log.talonario_vehiculo_id !== log.vehicle_id) {
                 const owner = vehicles.find(v => v.id === log.talonario_vehiculo_id);
@@ -188,7 +188,7 @@ export default function FuelControlPage() {
         const worksheet = XLSX.utils.json_to_sheet(excelData)
         const workbook = XLSX.utils.book_new()
         XLSX.utils.book_append_sheet(workbook, worksheet, "Combustible")
-        
+
         // Generate buffer and trigger download
         XLSX.writeFile(workbook, `combustible_${format(new Date(), "yyyy-MM-dd")}.xlsx`)
     }
@@ -221,10 +221,17 @@ export default function FuelControlPage() {
                             <p className="text-xs text-neutral-500 mt-1">Control de cargas</p>
                         </div>
                     </div>
-                    <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-5">
+                        <Link
+                            href="/control/combustible/auditoria"
+                            className="inline-flex items-center gap-1.5 text-xs text-neutral-600 hover:text-neutral-900 transition-colors active:scale-[0.985]"
+                        >
+                            <ShieldCheck className="w-3.5 h-3.5 text-neutral-400" strokeWidth={1.25} />
+                            <span>Auditoría</span>
+                        </Link>
                         <Link
                             href="/control/combustible/new"
-                            className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-900 hover:text-neutral-600 transition-colors"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-900 hover:text-neutral-600 transition-colors active:scale-[0.985]"
                         >
                             <Plus className="w-3.5 h-3.5" strokeWidth={1.25} />
                             <span className="hidden sm:inline">Nuevo ticket</span>
@@ -492,6 +499,22 @@ export default function FuelControlPage() {
                                                     <h3 className="font-medium text-sm text-neutral-900 truncate">{log.vehicle?.modelo}</h3>
                                                     {log.status === 'annulled' && (
                                                         <span className="text-xs text-red-600 font-medium">Anulado</span>
+                                                    )}
+                                                    {log.status !== 'annulled' && (log.audit?.audit_status === 'critical' || log.audit?.audit_status === 'warning') && (
+                                                        <span
+                                                            className={cn(
+                                                                "inline-flex items-center gap-1 text-xs",
+                                                                log.audit.audit_status === 'critical' ? "text-red-600 font-medium" : "text-neutral-600"
+                                                            )}
+                                                        >
+                                                            <span
+                                                                className={cn(
+                                                                    "w-1.5 h-1.5 rounded-full",
+                                                                    log.audit.audit_status === 'critical' ? "bg-red-600" : "bg-amber-500"
+                                                                )}
+                                                            />
+                                                            {log.audit.audit_status === 'critical' ? "Alerta" : "Revisar"}
+                                                        </span>
                                                     )}
                                                 </div>
                                                 <p className="text-xs text-neutral-500 font-mono mt-0.5">
@@ -807,5 +830,5 @@ export default function FuelControlPage() {
 }
 
 function Loader2({ className }: { className?: string }) {
-    return <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn("animate-spin", className)}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+    return <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn("animate-spin", className)}><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
 }
